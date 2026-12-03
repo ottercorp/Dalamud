@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 
+using Dalamud.Game.SignatureAliases;
 using Dalamud.Plugin.Services;
 
 using Iced.Intel;
@@ -160,7 +161,13 @@ public class SigScanner : IDisposable, ISigScanner
     /// <returns>An nint to the static memory location.</returns>
     public unsafe nint GetStaticAddressFromSig(string signature, int offset = 0)
     {
-        var instructionAddress = (byte*)this.ScanText(signature);
+        // Static address resolution depends on the instruction layout, which can differ between
+        // regions. Only entries explicitly marked as safe may be used here.
+        var alias = SignatureAliasProvider.Resolve(signature);
+        if (alias is { StaticSafe: false })
+            alias = null;
+
+        var instructionAddress = (byte*)this.ScanTextCore(signature, alias);
         instructionAddress += offset;
 
         try
@@ -211,7 +218,23 @@ public class SigScanner : IDisposable, ISigScanner
     /// <inheritdoc/>
     public nint ScanData(string signature)
     {
-        var scanRet = Scan(this.DataSectionBase, this.DataSectionSize, signature);
+        var alias = SignatureAliasProvider.Resolve(signature, SignatureAliasKind.Data);
+        var scanSignature = alias?.Cn ?? signature;
+
+        nint scanRet;
+        try
+        {
+            scanRet = Scan(this.DataSectionBase, this.DataSectionSize, scanSignature);
+        }
+        catch (KeyNotFoundException)
+        {
+            SignatureAliasProvider.ReportFailure(
+                alias is null ? SignatureAliasFailureKind.UnmappedNotFound : SignatureAliasFailureKind.MappedNotFound,
+                signature,
+                scanSignature,
+                alias);
+            throw;
+        }
 
         if (this.IsCopy)
             scanRet = new nint(scanRet.ToInt64() - this.moduleCopyOffset);
@@ -237,7 +260,23 @@ public class SigScanner : IDisposable, ISigScanner
     /// <inheritdoc/>
     public nint ScanModule(string signature)
     {
-        var scanRet = Scan(this.SearchBase, this.Module.ModuleMemorySize, signature);
+        var alias = SignatureAliasProvider.Resolve(signature, SignatureAliasKind.Module);
+        var scanSignature = alias?.Cn ?? signature;
+
+        nint scanRet;
+        try
+        {
+            scanRet = Scan(this.SearchBase, this.Module.ModuleMemorySize, scanSignature);
+        }
+        catch (KeyNotFoundException)
+        {
+            SignatureAliasProvider.ReportFailure(
+                alias is null ? SignatureAliasFailureKind.UnmappedNotFound : SignatureAliasFailureKind.MappedNotFound,
+                signature,
+                scanSignature,
+                alias);
+            throw;
+        }
 
         if (this.IsCopy)
             scanRet = new nint(scanRet.ToInt64() - this.moduleCopyOffset);
@@ -267,45 +306,8 @@ public class SigScanner : IDisposable, ISigScanner
     }
 
     /// <inheritdoc/>
-    public nint ScanText(string signature)
-    {
-        if (this.textCache != null)
-        {
-            if (this.textCache.TryGetValue(signature, out var address))
-            {
-                return new nint(address + this.Module.BaseAddress.ToInt64());
-            }
-        }
-
-        var scanRet = Scan(this.TextSectionBase, this.TextSectionSize, signature);
-        var insnByte = Marshal.ReadByte(scanRet);
-        var baseAddress = this.IsCopy ? this.moduleCopyOffset + this.Module.BaseAddress : this.Module.BaseAddress;
-
-        if (insnByte == 0xE8 || insnByte == 0xE9)
-        {
-            scanRet = ReadJmpCallSig(scanRet);
-            var rel = scanRet - baseAddress;
-            if (rel < 0 || rel >= this.TextSectionSize)
-            {
-                throw new KeyNotFoundException(
-                    $"Signature \"{signature}\" resolved to 0x{rel:X} which is outside .text section. Possible signature conflicts?");
-            }
-        }
-
-        if (this.IsCopy)
-        {
-            scanRet = scanRet - this.moduleCopyOffset;
-        }
-
-        // If this is below the module, there's bound to be a problem with the sig/resolution... Let's not save it
-        // TODO: THIS IS A HACK! FIX THE ROOT CAUSE!
-        if (this.textCache != null && scanRet.ToInt64() >= this.Module.BaseAddress.ToInt64())
-        {
-            this.textCache[signature] = scanRet.ToInt64() - this.Module.BaseAddress.ToInt64();
-        }
-
-        return scanRet;
-    }
+    public nint ScanText(string signature) =>
+        this.ScanTextCore(signature, SignatureAliasProvider.Resolve(signature));
 
     /// <inheritdoc/>
     public bool TryScanText(string signature, out nint result)
@@ -328,7 +330,8 @@ public class SigScanner : IDisposable, ISigScanner
     /// <inheritdoc/>
     public IEnumerable<nint> ScanAllText(string signature, CancellationToken cancellationToken)
     {
-        var (needle, mask, badShift) = ParseSignature(signature);
+        var alias = SignatureAliasProvider.Resolve(signature);
+        var (needle, mask, badShift) = ParseSignature(alias?.Cn ?? signature);
         var mBase = this.TextSectionBase;
         var mTo = this.TextSectionBase + this.TextSectionSize;
         while (mBase < mTo)
@@ -381,6 +384,37 @@ public class SigScanner : IDisposable, ISigScanner
     {
         this.Save();
         Marshal.FreeHGlobal(this.moduleCopyPtr);
+    }
+
+    /// <summary>
+    /// Counts how many times a signature matches in a region.
+    /// </summary>
+    /// <param name="baseAddress">The base address to scan from.</param>
+    /// <param name="size">The amount of bytes to scan.</param>
+    /// <param name="signature">The signature to count.</param>
+    /// <returns>The number of matches, capped at two.</returns>
+    private static int CountMatches(nint baseAddress, int size, string signature)
+    {
+        var (needle, mask, badShift) = ParseSignature(signature);
+        if (needle.Length == 0 || needle.Length > size)
+            return 0;
+
+        var count = 0;
+        var offset = 0;
+        while (offset <= size - needle.Length)
+        {
+            var index = IndexOf(baseAddress + offset, size - offset, needle, mask, badShift);
+            if (index < 0)
+                break;
+
+            count++;
+            if (count > 1)
+                return count;
+
+            offset += index + 1;
+        }
+
+        return count;
     }
 
     /// <summary>
@@ -543,6 +577,110 @@ public class SigScanner : IDisposable, ISigScanner
             this.textCache = new ConcurrentDictionary<string, long>();
             Log.Error(ex, "Couldn't load cached sigs");
         }
+    }
+
+    /// <summary>
+    /// Scans the .text section, applying a signature alias if one exists.
+    /// </summary>
+    /// <param name="signature">The signature the caller asked for.</param>
+    /// <param name="alias">The alias to apply, if any.</param>
+    /// <returns>The resolved address.</returns>
+    private nint ScanTextCore(string signature, SignatureAliasEntry? alias)
+    {
+        var scanSignature = alias?.Cn ?? signature;
+
+        if (this.textCache != null && this.textCache.TryGetValue(scanSignature, out var cachedAddress))
+        {
+            // The scanner searches a private copy of the module, so validate the checks against
+            // that copy instead of the live module, which may have been patched by plugins.
+            if (alias is null || alias.Validate(this.SearchBase + (int)cachedAddress))
+                return new nint(cachedAddress + this.Module.BaseAddress.ToInt64());
+
+            this.textCache.TryRemove(scanSignature, out _);
+            Log.Debug("Discarded stale signature alias cache entry for \"{Signature}\"", scanSignature);
+        }
+
+        if (alias is { Unique: true })
+        {
+            var matches = CountMatches(this.TextSectionBase, this.TextSectionSize, scanSignature);
+            if (matches != 1)
+            {
+                SignatureAliasProvider.ReportFailure(
+                    matches == 0 ? SignatureAliasFailureKind.MappedNotFound : SignatureAliasFailureKind.MappedAmbiguous,
+                    signature,
+                    scanSignature,
+                    alias);
+
+                throw new KeyNotFoundException(
+                    matches == 0
+                        ? $"Signature alias {alias} could not find \"{scanSignature}\" (requested \"{signature}\")."
+                        : $"Signature alias {alias} expected exactly one match of \"{scanSignature}\" (requested \"{signature}\") but found {matches}.");
+            }
+        }
+
+        nint scanRet;
+        try
+        {
+            scanRet = Scan(this.TextSectionBase, this.TextSectionSize, scanSignature);
+        }
+        catch (KeyNotFoundException)
+        {
+            SignatureAliasProvider.ReportFailure(
+                alias is null ? SignatureAliasFailureKind.UnmappedNotFound : SignatureAliasFailureKind.MappedNotFound,
+                signature,
+                scanSignature,
+                alias);
+            throw;
+        }
+
+        var insnByte = Marshal.ReadByte(scanRet);
+        var baseAddress = this.IsCopy ? this.moduleCopyOffset + this.Module.BaseAddress : this.Module.BaseAddress;
+
+        if (insnByte == 0xE8 || insnByte == 0xE9)
+        {
+            scanRet = ReadJmpCallSig(scanRet);
+            var rel = scanRet - baseAddress;
+            if (rel < 0 || rel >= this.TextSectionSize)
+            {
+                if (alias is not null)
+                {
+                    SignatureAliasProvider.ReportFailure(
+                        SignatureAliasFailureKind.MappedNotFound,
+                        signature,
+                        scanSignature,
+                        alias);
+                }
+
+                throw new KeyNotFoundException(
+                    $"Signature \"{scanSignature}\" resolved to 0x{rel:X} which is outside .text section. Possible signature conflicts?");
+            }
+        }
+
+        if (alias is not null && !alias.Validate(scanRet))
+        {
+            SignatureAliasProvider.ReportFailure(
+                SignatureAliasFailureKind.MappedCheckFailed,
+                signature,
+                scanSignature,
+                alias);
+
+            throw new KeyNotFoundException(
+                $"Signature alias {alias} resolved \"{scanSignature}\" (requested \"{signature}\") to a location that failed its verification checks.");
+        }
+
+        if (this.IsCopy)
+        {
+            scanRet = scanRet - this.moduleCopyOffset;
+        }
+
+        // If this is below the module, there's bound to be a problem with the sig/resolution... Let's not save it
+        // TODO: THIS IS A HACK! FIX THE ROOT CAUSE!
+        if (this.textCache != null && scanRet.ToInt64() >= this.Module.BaseAddress.ToInt64())
+        {
+            this.textCache[scanSignature] = scanRet.ToInt64() - this.Module.BaseAddress.ToInt64();
+        }
+
+        return scanRet;
     }
 
     private unsafe class UnsafeCodeReader : CodeReader

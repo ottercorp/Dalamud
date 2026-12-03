@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using Dalamud.Common;
 using Dalamud.Configuration.Internal;
 using Dalamud.Game;
+using Dalamud.Game.SignatureAliases;
 using Dalamud.Hooking.Internal.Verification;
 using Dalamud.Plugin.Internal;
 using Dalamud.Storage;
@@ -80,6 +81,16 @@ internal sealed class Dalamud : IServiceType
             cacheDir = fallbackDir;
             if (!cacheDir.Exists)
                 cacheDir.Create();
+        }
+
+        // Set up signature aliases before creating the scanner, so that early scans already benefit
+        // from the translation table shipped with DalamudAssets.
+        using (Timings.Start("SigAlias Init"))
+        {
+            SignatureAliasProvider.Initialize(
+                this.StartInfo.AssetDirectory,
+                this.StartInfo.GameVersion?.ToString(),
+                this.StartInfo.WorkingDirectory);
         }
 
         // Set up the SigScanner for our target module
